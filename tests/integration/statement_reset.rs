@@ -432,3 +432,35 @@ fn returning_read_all_rows_commits(tmp_db: TempDatabase) -> anyhow::Result<()> {
     assert_eq!(count, 3);
     Ok(())
 }
+
+/// Autocommit regression (issue #7260): a SELECT that has been stepped once
+/// (so the implicit read transaction is open) and is then dropped mid-iteration
+/// must NOT discard writes that other statements completed on the same
+/// connection while it was open. This mirrors SQLite's deferred-autocommit
+/// semantics — the write is durable; the autocommit is simply deferred until no
+/// statement is active.
+#[turso_macros::test(init_sql = "CREATE TABLE t (k TEXT PRIMARY KEY, v INTEGER);")]
+fn open_read_dropped_mid_iteration_keeps_writes(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    for k in ["a", "b", "c"] {
+        let mut sel = conn.prepare("SELECT COUNT(*) FROM t")?;
+        // Step once: starts executing the SELECT and opens the implicit read txn.
+        assert!(matches!(step_blocking(&mut sel)?, StepResult::Row));
+        // Write on the same connection while `sel` is still mid-iteration.
+        conn.execute(format!("INSERT INTO t (k, v) VALUES ('{k}', 1)"))?;
+        // Drop the SELECT mid-iteration (never stepped to Done).
+        drop(sel);
+        // The deferred commit runs with the SELECT's program state; it must
+        // not clobber the change counter the INSERT set (SQLite: finalizing
+        // a read statement never touches changes()).
+        assert_eq!(conn.changes(), 1, "changes() clobbered by deferred commit");
+    }
+    let rows = limbo_exec_rows(&conn, "SELECT k FROM t ORDER BY k");
+    assert_eq!(
+        rows.len(),
+        3,
+        "writes were discarded when an open read was dropped; got {}",
+        rows.len()
+    );
+    Ok(())
+}

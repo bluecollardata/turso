@@ -2595,7 +2595,76 @@ impl Program {
                 }
                 _ => match state.auto_txn_cleanup {
                     TxnCleanup::RollbackTxn => {
-                        self.rollback_current_txn(pager);
+                        // Deferred autocommit (issue #7260): when a read-only
+                        // statement that owns the implicit autocommit transaction
+                        // is dropped/reset cleanly while that transaction already
+                        // holds *completed* writes from other statements on this
+                        // connection, those writes must be committed, not
+                        // discarded — SQLite defers the autocommit until no
+                        // statement is active rather than dropping the write. A
+                        // read-only owner made no writes of its own, so there is
+                        // no partial DML of this statement to protect. Require
+                        // this to be the last active root statement so no other
+                        // statement can have partial in-flight DML in the txn.
+                        let defer_commit = err.is_none()
+                            && self.connection.get_auto_commit()
+                            && self.is_readonly()
+                            && matches!(
+                                self.connection.get_tx_state(),
+                                TransactionState::Write { .. }
+                            )
+                            && self
+                                .connection
+                                .n_active_root_statements
+                                .load(Ordering::SeqCst)
+                                <= 1;
+                        if defer_commit {
+                            let mv_store = self.connection.mv_store();
+                            if let Err(e) = execute::vtab_commit_all(&self.connection) {
+                                capture_abort_error(
+                                    &mut abort_error,
+                                    e,
+                                    "vtab_commit_all failed during deferred autocommit",
+                                );
+                            }
+                            if let Err(e) = execute::index_method_pre_commit_all(state, pager) {
+                                capture_abort_error(
+                                    &mut abort_error,
+                                    e,
+                                    "index_method_pre_commit_all failed during deferred autocommit",
+                                );
+                            }
+                            loop {
+                                match self.commit_txn(
+                                    pager.clone(),
+                                    state,
+                                    mv_store.as_ref(),
+                                    false,
+                                ) {
+                                    Ok(IOResult::Done(_)) => break,
+                                    Ok(IOResult::IO(io)) => {
+                                        if let Err(e) = io.wait(pager.io.as_ref()) {
+                                            capture_abort_error(
+                                                &mut abort_error,
+                                                e,
+                                                "IO error during deferred autocommit commit",
+                                            );
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        capture_abort_error(
+                                            &mut abort_error,
+                                            e,
+                                            "commit_txn failed during deferred autocommit",
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            self.rollback_current_txn(pager);
+                        }
                     }
                     TxnCleanup::RollbackSavepoint => {
                         if owns_auto_txn {
